@@ -1,0 +1,44 @@
+
+name: Publish Cobinar Dalus CLI
+
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v6
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v6
+        with:
+          node-version: "24"
+          registry-url: "https://registry.npmjs.org/"
+          package-manager-cache: false
+
+      - name: Verify package identity
+        run: |
+          npm pkg get name version repository
+          node -e "if (require('./package.json').name !== '@cobinar/dalus') process.exit(1)"
+
+      - name: Install dependencies
+        run: npm install --no-audit --no-fund --fetch-retries=3 --fetch-timeout=120000
+
+      - name: Test the SDK
+        run: npm test -- --passWithNoTests
+
+      - name: Preview package contents
+        run: npm pack --dry-run
+
+      - name: Publish to npm
+        run: npm publish --access public
+        env:
+          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
