@@ -1,9 +1,11 @@
-
 name: Publish Cobinar Dalus CLI
 
 on:
-  release:
-    types: [published]
+  push:
+    branches:
+      - main
+    paths:
+      - 'package.json'
   workflow_dispatch:
 
 permissions:
@@ -21,7 +23,7 @@ jobs:
         uses: actions/setup-node@v6
         with:
           node-version: "24"
-          registry-url: "https://registry.npmjs.org/"
+          registry-url: "https://npmjs.org"
           package-manager-cache: false
 
       - name: Verify package identity
@@ -32,8 +34,8 @@ jobs:
       - name: Install dependencies
         run: npm install --no-audit --no-fund --fetch-retries=3 --fetch-timeout=120000
 
-      - name: Test the SDK
-        run: npm test -- --passWithNoTests
+      - name: Test the CLI
+        run: npm test
 
       - name: Preview package contents
         run: npm pack --dry-run
@@ -42,4 +44,3 @@ jobs:
         run: npm publish --access public
         env:
           NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
-          
