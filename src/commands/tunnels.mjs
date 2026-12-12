@@ -26,8 +26,10 @@
 //
 //    Text frames   JSON control messages  {"t": "<type>", ...}
 //    Binary frames [u8 kind][u32 BE stream id][payload]
-//                  kind 1 = request body chunk   (gateway → agent)
-//                  kind 2 = response body chunk  (agent → gateway)
+//                  kind 1 = request body chunk   (gateway → agent, HTTP mode)
+//                  kind 2 = response body chunk  (agent → gateway, HTTP mode)
+//                  kind 3 = WS text message      (either way, WS mode)
+//                  kind 4 = WS binary message    (either way, WS mode)
 //
 //    agent → gw   agent.ready      { protocol_version, agent:{name,version},
 //                                    recv_window, max_streams }
@@ -37,14 +39,37 @@
 //                                    max_request_body_bytes } }
 //                 The tunnel is "online" once gateway.ready arrives.
 //    gw → agent   request.start    { sid, method, path, headers:[[k,v],…],
-//                                    has_body }
-//                 request.end      { sid }          (always sent, even w/o body)
+//                                    has_body, upgrade? }
+//                 request.end      { sid }          (always sent, even w/o body;
+//                                    not sent at all when upgrade was true)
 //    agent → gw   response.start   { sid, status, headers:[[k,v],…] }
-//                 response.end     { sid }          (closes the stream)
+//                                   status 101 means the local service accepted
+//                                   an upgrade: true request.start as a
+//                                   WebSocket — the stream is now WS mode, and
+//                                   kind 3/4 binary frames replace kind 1/2 for
+//                                   it in both directions until a stream.close
+//                                   or stream.error ends it. Any other status,
+//                                   upgrade requested or not, is an ordinary
+//                                   response (including the local service
+//                                   DECLINING an upgrade, which is exactly that:
+//                                   a normal status/headers/body).
+//                 response.end     { sid }          (closes the stream; HTTP
+//                                    mode only — a WS-mode stream ends via
+//                                    stream.close instead, never this)
 //    either way   stream.error     { sid, code, message? }  (closes the stream;
 //                                    gw → agent with code "cancelled" means the
 //                                    visitor went away)
-//    either way   stream.window    { sid, bytes }   flow-control credit
+//    either way   stream.close     { sid, code, reason? }  WS mode only: the
+//                                    sender's own WebSocket (the visitor's, for
+//                                    gw → agent; the local service's, for
+//                                    agent → gw) closed cleanly with this
+//                                    code/reason — closes the OTHER side's
+//                                    paired socket with the same code/reason,
+//                                    and the stream, without echoing a reply
+//    either way   stream.window    { sid, bytes }   flow-control credit (HTTP
+//                                    mode only — a WS-mode stream relies on
+//                                    the two underlying WebSocket connections'
+//                                    own buffering instead of a credit system)
 //    agent → gw   agent.shutdown   { reason }       (then close 1000)
 //
 //    Flow control is credit based, per stream and per direction (like HTTP/2):
@@ -85,6 +110,14 @@ const SESSION_PATH = '/tunnels/session'; // the dashboard worker's real routes a
 
 const FRAME_REQUEST_DATA = 0x01;
 const FRAME_RESPONSE_DATA = 0x02;
+// WS-mode only, once a stream's request.start carried upgrade: true and the
+// local service accepted (response.start status 101): these replace
+// FRAME_REQUEST_DATA/FRAME_RESPONSE_DATA for that stream and are genuinely
+// bidirectional, carrying one WS message each rather than a continuous
+// byte stream. Must match the gateway's own copy of these two values
+// exactly (TunnelGateway.ts).
+const FRAME_WS_TEXT = 0x03;
+const FRAME_WS_BINARY = 0x04;
 const FRAME_HEADER_BYTES = 5;
 
 const CLOSE_NORMAL = 1000;
@@ -389,7 +422,7 @@ function validateRequestStart(msg, limits, secrets) {
     maxBytes: limits.maxHeaderBytes,
     secrets,
   });
-  return { method, path: urlPath, headers, contentLength, hasBody: msg.has_body === true };
+  return { method, path: urlPath, headers, contentLength, hasBody: msg.has_body === true, upgrade: msg.upgrade === true };
 }
 
 function buildHeaderObject(pairs) {
@@ -568,6 +601,7 @@ class Stream {
     this.start = start;
     this.req = null;
     this.res = null;
+    this.localWs = null; // set instead of req/res when start.upgrade is true — see openWebSocket
     this.closed = false;
     this.finished = false;
     this.responseStarted = false;
@@ -591,6 +625,23 @@ class Stream {
     const hasHost = Object.keys(headers).some((k) => k.toLowerCase() === 'host');
     if (!hasHost) headers.host = `${target.hostname.includes(':') ? `[${target.hostname}]` : target.hostname}:${target.port}`;
     if (this.start.hasBody && this.start.contentLength === null) headers['transfer-encoding'] = 'chunked';
+    // The visitor's own Accept-Encoding (gzip/br/...) got this far via
+    // request.start's headers, same as any other header — but asking the
+    // local service not to compress at all is simpler and safer than
+    // relaying whatever it would otherwise pick: this proxy's response path
+    // (gateway DO -> Workers Response -> Cloudflare's own edge, which does
+    // its own compression handling for what a Worker returns) is an extra
+    // hop a plain Content-Encoding pass-through has to survive unchanged to
+    // not end up mismatched with the actual bytes — and a visitor is shown
+    // the raw compressed bytes as text the moment it doesn't. For a local
+    // dev/debug tunnel, the bandwidth saved by compressing isn't worth
+    // that fragility.
+    for (const k of Object.keys(headers)) {
+      if (k.toLowerCase() === 'accept-encoding') delete headers[k];
+    }
+    headers['accept-encoding'] = 'identity';
+
+    if (this.start.upgrade) return this.openWebSocket(headers);
 
     const opts = {
       method: this.start.method,
@@ -622,6 +673,105 @@ class Stream {
       socket.once('connect', clear);
       socket.once('close', clear);
     });
+  }
+
+  /** start.upgrade is true: a visitor's own WebSocket upgrade, forwarded
+   * here as a request.start same as any other — this is a SEPARATE
+   * handshake against the local service (see TunnelGateway.ts's Routing
+   * comment for why that's fine), done with the `ws` package already used
+   * for this agent's own connection to the gateway rather than hand-rolling
+   * the Upgrade handshake over raw http.request. */
+  openWebSocket(headers) {
+    const { agent } = this.conn;
+    const target = agent.target;
+    // A separate handshake gets a separate key the `ws` package generates
+    // itself; none of the visitor's own negotiation (which the gateway
+    // already stripped Upgrade/Connection from as hop-by-hop anyway)
+    // carries over.
+    for (const k of Object.keys(headers)) {
+      const lower = k.toLowerCase();
+      if (lower.startsWith('sec-websocket-') || lower === 'connection' || lower === 'upgrade') delete headers[k];
+    }
+    const scheme = target.scheme === 'https' ? 'wss' : 'ws';
+    const url = `${scheme}://${target.active}:${target.port}${this.start.path}`;
+    const opts = { headers, agent: agent.httpAgent(target.scheme) };
+    if (target.scheme === 'https' && target.hostname === 'localhost') opts.servername = 'localhost';
+
+    let ws;
+    try {
+      ws = new WebSocket(url, opts);
+    } catch (err) {
+      return this.fail('local_error', err);
+    }
+    this.localWs = ws;
+    // One connect-timeout timer, mirroring the plain-HTTP path above
+    // exactly, rather than also setting the `ws` package's own
+    // handshakeTimeout and risking the two disagreeing about how long a
+    // local handshake gets.
+    const connectTimer = setTimeout(() => ws.terminate(), agent.timing.localConnectMs);
+    const clearConnectTimer = () => clearTimeout(connectTimer);
+
+    ws.on('unexpected-response', (_req, res) => {
+      clearConnectTimer();
+      // The local service answered but declined the upgrade (a plain HTTP
+      // response, not 101) — relay it exactly like any other exchange;
+      // onResponse doesn't know or care that this stream started as an
+      // upgrade attempt.
+      this.onResponse(res);
+    });
+    ws.on('open', () => {
+      clearConnectTimer();
+      if (this.closed) {
+        ws.close();
+        return;
+      }
+      this.responseStarted = true;
+      this.touch();
+      this.conn.send({ t: 'response.start', sid: this.sid, status: 101, headers: [] });
+    });
+    ws.on('message', (data, isBinary) => this.onWsData(data, isBinary));
+    ws.on('close', (code, reasonBuf) => {
+      clearConnectTimer();
+      if (this.closed) return;
+      this.conn.send({ t: 'stream.close', sid: this.sid, code, reason: Buffer.isBuffer(reasonBuf) ? reasonBuf.toString('utf8').slice(0, 120) : '' });
+      this.destroy();
+    });
+    ws.on('error', (err) => {
+      clearConnectTimer();
+      if (this.closed) return;
+      if (!this.responseStarted) return this.fail(classifyLocalError(err, false), err);
+      this.onLocalError(err);
+    });
+  }
+
+  // WS-mode only: a message from the local service, relay it to the
+  // gateway as a FRAME_WS_TEXT/FRAME_WS_BINARY frame exactly as received —
+  // text stays text, binary stays binary.
+  onWsData(data, isBinary) {
+    if (this.closed) return;
+    this.touch();
+    const chunk = Buffer.isBuffer(data) ? data : Buffer.from(data);
+    this.conn.sendData(isBinary ? FRAME_WS_BINARY : FRAME_WS_TEXT, this.sid, chunk).catch(() => this.destroy());
+  }
+
+  // WS-mode only: the gateway reports the visitor's WebSocket closed (its
+  // own stream.close, sent from webSocketClose) — close the local
+  // connection with that same code/reason rather than destroy()'s generic
+  // teardown, then clean up without echoing another stream.close back.
+  onCloseFromGateway(msg) {
+    if (this.closed || !this.localWs) return;
+    const code = Number.isInteger(msg.code) && msg.code >= 1000 && msg.code <= 4999 ? msg.code : 1000;
+    const reason = typeof msg.reason === 'string' ? msg.reason.slice(0, 120) : '';
+    if (this.localWs.readyState === WebSocket.OPEN) {
+      try {
+        this.localWs.close(code, reason);
+      } catch {
+        this.localWs.terminate();
+      }
+    } else {
+      this.localWs.terminate();
+    }
+    this.destroy();
   }
 
   // request body: gateway → local service
@@ -741,6 +891,7 @@ class Stream {
   }
 
   sweep(now) {
+    if (this.localWs) return; // a WS-mode stream is expected to idle far longer than a normal exchange; its own close/error ends it, not this
     if (!this.closed && now - this.lastActivity > this.conn.agent.timing.streamIdleMs) {
       this.fail('local_timeout', Object.assign(new Error('idle'), { code: 'LOCAL_TIMEOUT' }));
     }
@@ -753,6 +904,17 @@ class Stream {
     for (const w of this.waiters.splice(0)) w.reject(new Error('stream closed'));
     if (this.res && !this.res.destroyed && !this.finished) this.res.destroy();
     if (this.req && !this.req.destroyed) this.req.destroy();
+    if (this.localWs && this.localWs.readyState !== WebSocket.CLOSED && this.localWs.readyState !== WebSocket.CLOSING) {
+      try {
+        this.localWs.close(1001, 'tunnel closing');
+      } catch {
+        try {
+          this.localWs.terminate();
+        } catch {
+          /* already gone */
+        }
+      }
+    }
   }
 }
 
@@ -876,6 +1038,9 @@ class Connection {
         return this.withStream(msg, (s) => s.onWindow(msg.bytes));
       case 'stream.error':
         return this.withStream(msg, (s) => s.cancel());
+      case 'stream.close':
+        // WS-mode only: the gateway reports the visitor's WebSocket closed.
+        return this.withStream(msg, (s) => s.onCloseFromGateway(msg));
       default:
         return this.protocolError(`unknown message type ${msg.t.slice(0, 40)}`);
     }
@@ -888,10 +1053,23 @@ class Connection {
   }
 
   onBinary(buf) {
-    if (!this.ready || buf.length < FRAME_HEADER_BYTES || buf[0] !== FRAME_REQUEST_DATA) return this.protocolError('invalid binary frame');
+    if (!this.ready || buf.length < FRAME_HEADER_BYTES) return this.protocolError('invalid binary frame');
+    const kind = buf[0];
+    if (kind !== FRAME_REQUEST_DATA && kind !== FRAME_WS_TEXT && kind !== FRAME_WS_BINARY) return this.protocolError('invalid binary frame');
     if (buf.length - FRAME_HEADER_BYTES > LIMITS.maxFramePayload) return this.protocolError('frame too large');
     const stream = this.streams.get(buf.readUInt32BE(1));
-    if (stream) stream.onRequestData(buf.subarray(FRAME_HEADER_BYTES));
+    if (!stream) return;
+    const payload = buf.subarray(FRAME_HEADER_BYTES);
+    if (kind === FRAME_REQUEST_DATA) return stream.onRequestData(payload);
+    // FRAME_WS_TEXT/FRAME_WS_BINARY: a visitor's own WS message, relayed
+    // here by the gateway — forward it to the local service exactly as the
+    // visitor sent it.
+    if (!stream.localWs || stream.localWs.readyState !== WebSocket.OPEN) return;
+    try {
+      stream.localWs.send(payload, { binary: kind === FRAME_WS_BINARY });
+    } catch (err) {
+      stream.fail('local_error', err);
+    }
   }
 
   onGatewayReady(msg) {
@@ -1436,6 +1614,8 @@ export {
   SESSION_PATH,
   FRAME_REQUEST_DATA,
   FRAME_RESPONSE_DATA,
+  FRAME_WS_TEXT,
+  FRAME_WS_BINARY,
   CLOSE_NORMAL,
   CLOSE_REVOKED,
   CLOSE_REPLACED,

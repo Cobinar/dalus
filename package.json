@@ -1,6 +1,7 @@
+
 {
   "name": "@cobinar/dalus",
-  "version": "0.1.17",
+  "version": "0.1.18",
   "description": "Deploy Cobinar projects (Edge Compute, Static Hosting, Object Storage, Document DB, Vault) from the command line.",
   "bin": {
     "dalus": "./bin/dalus.mjs"
@@ -11,7 +12,7 @@
     "node": ">=18.0.0"
   },
   "scripts": {
-    "test": "node --test test/tunnels.test.mjs test/bareUpgrade.test.mjs"
+    "test": "node --test test/tunnels.test.mjs test/bareUpgrade.test.mjs test/wsUpgrade.test.mjs"
   },
   "dependencies": {
     "jsonc-parser": "^3.3.1",
