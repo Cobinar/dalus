@@ -1,0 +1,23 @@
+{
+	"$schema": "node_modules/wrangler/config-schema.json",
+	"name": "dalus",
+	"main": "src/commands/index.js",
+	"compatibility_date": "2026-09-18",
+	"workers_dev": false,
+	"routes": [
+		"8bnk.dalus.cobinar.com"
+	],
+	"vars": {
+		"DALUS_AUTH_CLIENT_ID": "cs_7956a14267a74160fdb0b6fefcd4f2678d363d5e9011990c2cc94805bf366f4f"
+	},
+	"kv_namespaces": [
+		{
+			"binding": "SSO_KV",
+			"id": "eb6b3b49926b49238abd4bfdecfb6a3c",
+			"remote": true
+		}
+	],
+	"observability": {
+		"enabled": true
+	}
+}
