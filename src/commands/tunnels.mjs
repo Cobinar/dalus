@@ -101,6 +101,7 @@ import fs from 'fs';
 import path from 'path';
 import { WebSocket } from 'ws';
 import { loadCredentials, CREDENTIALS_PATH } from '../config.mjs';
+import { getPackageVersion } from '../version.mjs';
 
 // ─── protocol constants & limits ─────────────────────────────────────────────
 
@@ -130,12 +131,22 @@ const LIMITS = {
   // Request-body bytes the gateway may have in flight, per stream. A single stream's
   // throughput is capped at window / round-trip-time, so this is the main knob to tune.
   recvWindow: 1024 * 1024,
-  maxFramePayload: 256 * 1024, // largest binary frame payload we accept
+  maxFramePayload: 256 * 1024, // largest binary frame payload we accept — HTTP-mode (FRAME_REQUEST_DATA) only; see onBinary
   maxChunk: 64 * 1024, // largest response-body frame we send
   maxHeaderBytes: 64 * 1024,
   maxHeaderCount: 100,
   maxPathLength: 8192,
-  maxMessageBytes: 512 * 1024, // largest WebSocket message we accept
+  // WS-mode only (FRAME_WS_TEXT/FRAME_WS_BINARY), either direction — must
+  // match the gateway's own copy of this value (TunnelGateway.ts); see its
+  // comment for why this is a separate, much larger number than
+  // maxFramePayload.
+  maxWsMessageBytes: 8 * 1024 * 1024,
+  // The `ws` package's own maxPayload for this agent's connection to the
+  // gateway: the largest single incoming WS message (frame header +
+  // payload) it will accept before auto-terminating the connection. Needs
+  // headroom over the larger of the two frame limits above, not just the
+  // HTTP-mode one, now that a WS-mode frame can legitimately be this large.
+  maxMessageBytes: 8 * 1024 * 1024 + FRAME_HEADER_BYTES + 4096,
   maxWindowGrant: 64 * 1024 * 1024,
 };
 const CREDIT_BATCH = LIMITS.recvWindow / 4;
@@ -157,14 +168,7 @@ const TIMING = {
 
 const STATE_DIR = path.join(path.dirname(CREDENTIALS_PATH), 'tunnels');
 
-function readPackageVersion() {
-  try {
-    return JSON.parse(fs.readFileSync(new URL('../../package.json', import.meta.url), 'utf8')).version || 'unknown';
-  } catch {
-    return 'unknown';
-  }
-}
-const AGENT_VERSION = readPackageVersion();
+const AGENT_VERSION = getPackageVersion();
 
 const USAGE = `Usage:
   dalus tunnel --start <TUNNEL_TOKEN> --port <target> [--api-base <url>]
@@ -751,6 +755,21 @@ class Stream {
     if (this.closed) return;
     this.touch();
     const chunk = Buffer.isBuffer(data) ? data : Buffer.from(data);
+    if (chunk.length > LIMITS.maxWsMessageBytes) {
+      // Scoped to just this stream (the gateway would reject it the same
+      // way on arrival regardless, per its own maxWsMessageBytes check —
+      // failing here first just skips transmitting a multi-megabyte frame
+      // that would only be rejected on the other end anyway).
+      this.conn.send({ t: 'stream.error', sid: this.sid, code: 'message_too_large' });
+      if (this.localWs && this.localWs.readyState === WebSocket.OPEN) {
+        try {
+          this.localWs.close(1009, 'message too large');
+        } catch {
+          this.localWs.terminate();
+        }
+      }
+      return this.destroy();
+    }
     this.conn.sendData(isBinary ? FRAME_WS_BINARY : FRAME_WS_TEXT, this.sid, chunk).catch(() => this.destroy());
   }
 
@@ -1056,15 +1075,38 @@ class Connection {
     if (!this.ready || buf.length < FRAME_HEADER_BYTES) return this.protocolError('invalid binary frame');
     const kind = buf[0];
     if (kind !== FRAME_REQUEST_DATA && kind !== FRAME_WS_TEXT && kind !== FRAME_WS_BINARY) return this.protocolError('invalid binary frame');
-    if (buf.length - FRAME_HEADER_BYTES > LIMITS.maxFramePayload) return this.protocolError('frame too large');
-    const stream = this.streams.get(buf.readUInt32BE(1));
-    if (!stream) return;
     const payload = buf.subarray(FRAME_HEADER_BYTES);
-    if (kind === FRAME_REQUEST_DATA) return stream.onRequestData(payload);
+    const stream = this.streams.get(buf.readUInt32BE(1));
+    if (kind === FRAME_REQUEST_DATA) {
+      // HTTP-mode: the gateway agreed to chunk at maxFramePayload, so a
+      // frame over that means a confused or misbehaving gateway — worth
+      // closing the whole connection over, same as any other protocol
+      // violation.
+      if (payload.length > LIMITS.maxFramePayload) return this.protocolError('frame too large');
+      if (stream) stream.onRequestData(payload);
+      return;
+    }
     // FRAME_WS_TEXT/FRAME_WS_BINARY: a visitor's own WS message, relayed
-    // here by the gateway — forward it to the local service exactly as the
-    // visitor sent it.
-    if (!stream.localWs || stream.localWs.readyState !== WebSocket.OPEN) return;
+    // here by the gateway. maxWsMessageBytes, not maxFramePayload — the
+    // gateway's own check before ever sending this uses the same larger
+    // limit (see TunnelGateway.ts's onVisitorMessage), so this is a
+    // sanity check against a future gateway bug or version mismatch, not
+    // an expected rejection path; failing just this one stream rather than
+    // the whole connection either way.
+    if (payload.length > LIMITS.maxWsMessageBytes) {
+      if (!stream) return;
+      this.send({ t: 'stream.error', sid: stream.sid, code: 'message_too_large' });
+      if (stream.localWs && stream.localWs.readyState === WebSocket.OPEN) {
+        try {
+          stream.localWs.close(1009, 'message too large');
+        } catch {
+          stream.localWs.terminate();
+        }
+      }
+      stream.destroy();
+      return;
+    }
+    if (!stream || !stream.localWs || stream.localWs.readyState !== WebSocket.OPEN) return;
     try {
       stream.localWs.send(payload, { binary: kind === FRAME_WS_BINARY });
     } catch (err) {

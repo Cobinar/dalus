@@ -5,19 +5,23 @@ import { loginCommand } from '../src/commands/login.mjs';
 import { forgeCommand } from '../src/commands/forge.mjs';
 import { initCommand } from '../src/commands/init.mjs';
 import { tunnelCommand } from '../src/commands/tunnels.mjs';
+import { installCommand } from '../src/commands/install.mjs';
+import { getPackageVersion, PACKAGE_NAME } from '../src/version.mjs';
 
 const HELP = `dalus — deploy Cobinar projects from the command line
 
 Usage:
   dalus login [--api-base <url>] [--token <token>]
-  dalus login --whoami
-  dalus login --logout
+  dalus whoami
+  dalus logout
+  dalus install [<version>|--latest]
   dalus init [--force]
   dalus forge [--pages] [--workers] [--storage] [--database] [--vault]
               [--env <name>] [--name <resourceName>] [--yes]
   dalus tunnel --start <TUNNEL_TOKEN> --port <localhost:8080> [--api-base <url>]
   dalus tunnel --status
   dalus tunnel --stop
+  dalus --version
 
   Bare "dalus forge" deploys every resource in dalus.jsonc / dalus.toml /
   dalus.json found in the current directory. Passing one or more of
@@ -31,10 +35,15 @@ Usage:
   targets only) at your Cobinar tunnel hostname. Run "dalus tunnel --help"
   for the supported targets.
 
+  "dalus install" with no arguments lists recently published versions and
+  lets you pick one (Enter installs the latest); "dalus install --latest"
+  or "dalus install <version>" skips straight to installing that one.
+
 Examples:
   dalus forge --pages
   dalus forge --workers --env staging
   dalus forge
+  dalus install --latest
 `;
 
 async function main() {
@@ -44,6 +53,19 @@ async function main() {
     case 'login':
       await loginCommand(args);
       break;
+    // whoami/logout used to be reachable only as "dalus login --whoami"/
+    // "--logout" — that old form still works below (loginCommand itself
+    // still checks for both flags first, unchanged), since nothing about
+    // adding these two top-level cases needs it to stop working.
+    case 'whoami':
+      await loginCommand(['--whoami', ...args]);
+      break;
+    case 'logout':
+      await loginCommand(['--logout', ...args]);
+      break;
+    case 'install':
+      await installCommand(args);
+      break;
     case 'forge':
       await forgeCommand(args);
       break;
@@ -52,6 +74,11 @@ async function main() {
       break;
     case 'tunnel':
       await tunnelCommand(args);
+      break;
+    case '--version':
+    case '-v':
+    case 'version':
+      console.log(`${PACKAGE_NAME}@${getPackageVersion()}`);
       break;
     case '--help':
     case '-h':

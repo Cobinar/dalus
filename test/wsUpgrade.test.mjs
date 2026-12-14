@@ -17,8 +17,8 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import http from 'node:http';
-import { WebSocketServer } from 'ws';
-import { TunnelAgent, Connection, Target, parseTarget, PROTOCOL_VERSION, FRAME_WS_TEXT, FRAME_WS_BINARY } from '../src/commands/tunnels.mjs';
+import { WebSocket, WebSocketServer } from 'ws';
+import { TunnelAgent, Connection, Target, parseTarget, PROTOCOL_VERSION, FRAME_WS_TEXT, FRAME_WS_BINARY, LIMITS } from '../src/commands/tunnels.mjs';
 
 async function waitFor(fn, ms = 3000, what = 'condition') {
   const deadline = Date.now() + ms;
@@ -186,6 +186,66 @@ test('the agent closes the local WebSocket when the gateway reports the visitor 
       const closedCode = new Promise((resolve) => local.sockets[0].on('close', (code) => resolve(code)));
       gw.sendJson({ t: 'stream.close', sid, code: 4000, reason: 'visitor left' });
       assert.equal(await closedCode, 4000);
+    });
+  } finally {
+    await local.close();
+  }
+});
+
+test('a WS message well over the old HTTP-mode frame cap, but under maxWsMessageBytes, still gets through both ways', { timeout: 10000 }, async () => {
+  const local = await new LocalWsServer().listen();
+  try {
+    await connected(local.port, async (gw) => {
+      const sid = 13;
+      gw.sendJson({ t: 'request.start', sid, method: 'GET', path: '/ws', headers: [['host', 'x']], has_body: false, upgrade: true });
+      await gw.waitForMessage((m) => m.t === 'response.start' && m.sid === sid);
+      await waitFor(() => local.sockets.length > 0, 3000, 'local WS accepted');
+
+      // 1 MiB — comfortably over the old 256 KiB maxFramePayload cap this
+      // used to be checked against for WS frames too, comfortably under
+      // maxWsMessageBytes (8 MiB). This is the actual regression case: a
+      // real app's protocol message this size used to take the whole
+      // tunnel down, not just fail cleanly.
+      const big = Buffer.alloc(1024 * 1024, 0x5a);
+      gw.sendBinary(FRAME_WS_BINARY, sid, big);
+      await waitFor(() => local.received.length > 0, 5000, 'local service received the large message');
+      assert.equal(local.received[0].data.length, big.length);
+      assert.ok(big.equals(local.received[0].data));
+
+      local.sockets[0].send(big, { binary: true });
+      const f = await gw.waitForFrame((fr) => fr.sid === sid, 5000);
+      assert.equal(f.payload.length, big.length);
+      assert.ok(big.equals(Buffer.from(f.payload)));
+    });
+  } finally {
+    await local.close();
+  }
+});
+
+test('a WS message over maxWsMessageBytes fails only that stream, not the whole agent connection', { timeout: 10000 }, async () => {
+  const local = await new LocalWsServer().listen();
+  try {
+    await connected(local.port, async (gw, conn) => {
+      const sidA = 21;
+      gw.sendJson({ t: 'request.start', sid: sidA, method: 'GET', path: '/ws', headers: [['host', 'x']], has_body: false, upgrade: true });
+      await gw.waitForMessage((m) => m.t === 'response.start' && m.sid === sidA);
+      await waitFor(() => local.sockets.length > 0, 3000, 'local WS accepted');
+
+      const tooBig = Buffer.alloc(LIMITS.maxWsMessageBytes + 1, 0x01);
+      local.sockets[0].send(tooBig, { binary: true });
+
+      const err = await gw.waitForMessage((m) => m.t === 'stream.error' && m.sid === sidA, 5000);
+      assert.equal(err.code, 'message_too_large');
+      // The agent's own connection to the (mock) gateway must still be
+      // alive and usable — this is the actual regression: it used to take
+      // the whole connection down, which looked like "another agent
+      // connected and replaced this session" once the agent reconnected.
+      assert.equal(conn.ws.readyState, WebSocket.OPEN, "the agent's connection to the gateway must survive one oversized WS message");
+
+      const sidB = 22;
+      gw.sendJson({ t: 'request.start', sid: sidB, method: 'GET', path: '/ws2', headers: [['host', 'x']], has_body: false, upgrade: true });
+      const start2 = await gw.waitForMessage((m) => m.t === 'response.start' && m.sid === sidB, 3000);
+      assert.equal(start2.status, 101, 'a second, unrelated stream opens normally on the same still-alive connection');
     });
   } finally {
     await local.close();
