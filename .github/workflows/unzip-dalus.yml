@@ -1,0 +1,42 @@
+name: Unzip and Delete dalus.zip
+
+on:
+  push:
+    branches:
+      - main
+    paths:
+      - 'dalus.zip'
+
+permissions:
+  contents: write
+
+jobs:
+  unzip:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Unzip and remove dalus.zip
+        run: |
+          if [ -f "dalus.zip" ]; then
+            unzip -o dalus.zip -d .
+            rm dalus.zip
+          else
+            echo "dalus.zip not found in root."
+            exit 0
+          fi
+
+      - name: Commit and push changes
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@https://github.com"
+          git add -A
+          
+          if ! git diff --staged --quiet; then
+            git commit -m "Extract and delete dalus.zip"
+            git push
+          else
+            echo "No changes to commit."
+          fi
