@@ -1643,6 +1643,40 @@ async function startCommand(opts) {
     if (state.stopRequested()) agent.stop();
   }, TIMING.stopPollMs);
 
+  // A bug we haven't found yet (like onRequestEnd's null this.req, once)
+  // should cost the current connection, not the whole tunnel. Node's own
+  // docs are right that resuming after an uncaughtException isn't safe in
+  // general — we don't actually know what state the throw left things in —
+  // so this doesn't try to paper over anything: it logs the real error,
+  // force-closes the one connection so run()'s existing reconnect-with-
+  // backoff path picks it up exactly like any ordinary disconnect, and if
+  // that keeps happening in a tight loop (a real structural bug, not a
+  // one-off), it gives up loudly instead of reconnect-looping forever.
+  const uncaughtWindowMs = 60_000;
+  const uncaughtLimit = 5;
+  let uncaughtTimes = [];
+  const onUncaught = (err) => {
+    agent.logLine(`Unexpected internal error, reconnecting: ${err && err.stack ? err.stack : err}`);
+    const now = Date.now();
+    uncaughtTimes = uncaughtTimes.filter((t) => now - t < uncaughtWindowMs);
+    uncaughtTimes.push(now);
+    if (uncaughtTimes.length > uncaughtLimit) {
+      agent.logLine(`Too many internal errors in the last ${uncaughtWindowMs / 1000}s — stopping instead of keeping that up.`);
+      process.exitCode = 1;
+      agent.stop();
+      return;
+    }
+    const ws = agent._current && agent._current.ws;
+    if (ws) {
+      try {
+        ws.terminate();
+      } catch {
+        /* already gone */
+      }
+    }
+  };
+  process.on('uncaughtException', onUncaught);
+
   try {
     const result = await agent.run();
     if (result.reason === 'fatal') process.exitCode = 1;
@@ -1650,6 +1684,7 @@ async function startCommand(opts) {
   } finally {
     clearInterval(stopPoll);
     for (const name of signalNames) process.removeListener(name, onSignal);
+    process.removeListener('uncaughtException', onUncaught);
     state.remove();
   }
 }
