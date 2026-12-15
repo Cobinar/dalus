@@ -799,6 +799,14 @@ class Stream {
     if (this.reqEnded) return this.fail('protocol_error');
     const n = buf.length;
     if (n === 0) return;
+    // An upgrade stream has no this.req at all — open() routed it straight
+    // to openWebSocket() instead (see the constructor and onRequestEnd's
+    // comment below). An upgrade handshake request body is always empty in
+    // every real case this has ever been tested against, so this is
+    // defensive rather than a known live path — but silently dropping it is
+    // clearly safer than a null-deref crash on this.req.write() below if
+    // some client out there ever does send one.
+    if (!this.req) return;
     if (n > this.recvCredit) return this.fail('flow_control_error');
     this.recvCredit -= n;
     this.reqBytes += n;
@@ -824,6 +832,16 @@ class Stream {
     if (this.reqEnded) return this.fail('protocol_error');
     this.reqEnded = true;
     if (this.start.contentLength !== null && this.reqBytes !== this.start.contentLength) return this.fail('bad_request');
+    // Every upgrade stream reaches exactly this point: the gateway relays
+    // request.end for the original handshake request like any other
+    // request (that request's body — always empty for a real WebSocket
+    // upgrade — still formally "ends"), but open() sent this stream to
+    // openWebSocket() instead of the this.req = req path, specifically
+    // because it's an upgrade (see the constructor's comment on localWs).
+    // There is no local HTTP request to end, so doing it unconditionally
+    // crashed the whole agent process on the very first upgrade a tunnel
+    // ever relayed — code-server's editor connection included.
+    if (!this.req) return;
     this.req.end();
   }
 

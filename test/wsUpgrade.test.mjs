@@ -174,6 +174,37 @@ test('a visitor WebSocket upgrade is relayed to the local service and back, both
   }
 });
 
+test('request.end for an upgrade stream (the handshake request itself has no body) does not crash the agent', { timeout: 10000 }, async () => {
+  const local = await new LocalWsServer().listen();
+  try {
+    await connected(local.port, async (gw, conn) => {
+      const sid = 31;
+      gw.sendJson({ t: 'request.start', sid, method: 'GET', path: '/ws', headers: [['host', 'x']], has_body: false, upgrade: true });
+      // A real gateway sends request.end right behind request.start for a
+      // bodyless request — which every real-world upgrade handshake is.
+      // open() routes an upgrade stream to openWebSocket() instead of the
+      // this.req = req path (see the constructor's comment on localWs), so
+      // onRequestEnd used to call this.req.end() on a null this.req here
+      // and take the whole agent process down with an uncaught TypeError —
+      // this is what "it closes once code-server finished loading" turned
+      // out to be: the very first upgrade any tunnel ever relayed crashed
+      // it outright, no race or load required.
+      gw.sendJson({ t: 'request.end', sid });
+
+      const start = await gw.waitForMessage((m) => m.t === 'response.start' && m.sid === sid, 3000);
+      assert.equal(start.status, 101, 'the upgrade still completes normally after request.end');
+      assert.equal(conn.ws.readyState, WebSocket.OPEN, "the agent's connection to the gateway must survive request.end on an upgrade stream");
+
+      // and the stream itself still works, both ways, afterward
+      gw.sendBinary(FRAME_WS_TEXT, sid, Buffer.from('still alive'));
+      await waitFor(() => local.received.length > 0, 3000, 'local service received the relayed message');
+      assert.equal(local.received[0].data.toString('utf8'), 'still alive');
+    });
+  } finally {
+    await local.close();
+  }
+});
+
 test('the agent closes the local WebSocket when the gateway reports the visitor left', { timeout: 10000 }, async () => {
   const local = await new LocalWsServer().listen();
   try {
