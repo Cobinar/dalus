@@ -950,6 +950,16 @@ class Connection {
     this.finished = false;
     this.onlineAt = 0;
     this.lastRx = Date.now();
+    // Tracked separately from lastRx: evidence the LOCAL write side of this
+    // socket is alive and making progress, independent of whether the
+    // gateway has sent anything back recently. A one-directional burst
+    // (relaying a big response from a local service like code-server, where
+    // almost everything flows agent -> gateway for a while) queues our own
+    // ping behind that same backlog on this one ordered socket, so a pong
+    // can legitimately lag far behind the 3x keepalive window below even
+    // though the connection is completely healthy. See the keepalive check
+    // in onGatewayReady for how this is used alongside lastRx.
+    this.lastTx = Date.now();
     this.handshakeStatus = 0;
     this.protocolFault = null;
     this.lastError = null;
@@ -1019,7 +1029,11 @@ class Connection {
       frame[0] = kind;
       frame.writeUInt32BE(sid, 1);
       chunk.copy(frame, FRAME_HEADER_BYTES);
-      this.ws.send(frame, { binary: true }, (err) => (err ? reject(err) : resolve()));
+      this.ws.send(frame, { binary: true }, (err) => {
+        if (err) return reject(err);
+        this.lastTx = Date.now();
+        resolve();
+      });
     });
   }
 
@@ -1137,7 +1151,13 @@ class Connection {
     }, this.agent.timing.sweepMs);
     if (this.limits.keepaliveMs > 0) {
       this.pingTimer = setInterval(() => {
-        if (Date.now() - this.lastRx > this.limits.keepaliveMs * 3) return this.ws.terminate();
+        // Dead only if BOTH directions have been quiet: a steady outbound
+        // relay (this.lastTx) is just as much proof of a live socket as a
+        // received byte (this.lastRx) is, and treating a one-directional
+        // burst as silence is exactly what made large transfers (code-server
+        // loading its editor UI, say) look dead mid-stream and get
+        // reconnected out from under themselves.
+        if (Date.now() - Math.max(this.lastRx, this.lastTx) > this.limits.keepaliveMs * 3) return this.ws.terminate();
         if (this.ws.readyState === WebSocket.OPEN) this.ws.ping();
       }, this.limits.keepaliveMs);
     }
