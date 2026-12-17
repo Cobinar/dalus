@@ -174,17 +174,20 @@ const USAGE = `Usage:
   dalus tunnel --start <TUNNEL_TOKEN> --port <target> [--api-base <url>]
   dalus tunnel --status
   dalus tunnel --stop
+  dalus tunnel --tail [<hostname-or-pid>]
 
   <target> is where YOUR service listens, on this machine (loopback only):
     8080                       http://localhost:8080
     localhost:8080             http://localhost:8080
     127.0.0.1:8080             [::1]:8080
     https://localhost:8443     an HTTPS service (its certificate is verified)
-  v1 forwards HTTP/HTTPS requests only; WebSocket upgrades are not proxied.
+  Forwards HTTP/HTTPS requests and WebSocket upgrades.
   --api-base defaults to the URL saved by "dalus login".
 
   --start runs in this terminal; stop it with Ctrl+C, or run
   "dalus tunnel --stop" from another terminal.
+  --tail streams a running tunnel's log live, from another terminal — picks
+  the one running tunnel automatically, or name one if several are running.
 `;
 
 class TunnelUsageError extends Error {}
@@ -1314,6 +1317,11 @@ class TunnelAgent {
       this.logLine('Reconnected.');
     } else {
       this.everOnline = true;
+      // setState first: it's what gives state.logFile its value (see
+      // StateFile.update), so the very banner announcing the tunnel is
+      // online is itself captured for "dalus tunnel --tail" rather than
+      // lost before the log file exists to catch it.
+      this.setState('online');
       this.log('');
       this.log('Tunnel online');
       this.log(`  Public URL : ${info.hostname ? `https://${info.hostname}` : '(hostname not reported)'}`);
@@ -1322,7 +1330,7 @@ class TunnelAgent {
       this.log('');
     }
     this.lastError = null;
-    this.setState('online');
+    this.setState('online'); // harmless to repeat for the branch above — same status, just updates the file again
   }
 
   stop() {
@@ -1442,6 +1450,7 @@ class StateFile {
     this.pid = pid;
     this.file = null;
     this.stopFile = null;
+    this.logFile = null;
   }
 
   update(snapshot) {
@@ -1449,6 +1458,7 @@ class StateFile {
     const id = String(snapshot.tunnelId).replace(/[^A-Za-z0-9._-]/g, '_').slice(0, 64);
     this.file = path.join(this.dir, `${id}.${this.pid}.json`);
     this.stopFile = path.join(this.dir, `${id}.${this.pid}.stop`);
+    this.logFile = path.join(this.dir, `${id}.${this.pid}.log`);
     try {
       fs.mkdirSync(this.dir, { recursive: true, mode: 0o700 });
       const tmp = `${this.file}.tmp`;
@@ -1459,12 +1469,26 @@ class StateFile {
     }
   }
 
+  // Written to by startCommand's log wrapper, so "dalus tunnel --tail" in
+  // another terminal has something to follow — see listAgents/tailCommand.
+  // this.logFile only exists from the same moment this.file first does
+  // (both derived together, above), so there's no window where --tail can
+  // find the agent via --status's own listAgents() but has no log yet.
+  appendLog(line) {
+    if (!this.logFile) return;
+    try {
+      fs.appendFileSync(this.logFile, line + '\n', { mode: 0o600 });
+    } catch {
+      /* advisory only, same as update() */
+    }
+  }
+
   stopRequested() {
     return Boolean(this.stopFile) && fs.existsSync(this.stopFile);
   }
 
   remove() {
-    for (const f of [this.file, this.stopFile]) {
+    for (const f of [this.file, this.stopFile, this.logFile]) {
       try {
         if (f) fs.unlinkSync(f);
       } catch {
@@ -1501,16 +1525,24 @@ function formatUptime(iso) {
   return `${Math.floor(secs / 3600)}h ${Math.floor((secs % 3600) / 60)}m`;
 }
 
-function statusCommand() {
-  const agents = listAgents();
-  const live = agents.filter((a) => a.alive);
-  for (const a of agents.filter((x) => !x.alive)) {
+// Shared by statusCommand and tailCommand: a dead agent's .json, plus
+// whichever of its .stop/.log siblings happened to still be lying around
+// (an agent that never got that far never made a .log in the first place,
+// so unlinking one that doesn't exist is just a no-op, same as the others).
+function cleanupDeadAgent(jsonFile) {
+  for (const f of [jsonFile, jsonFile.replace(/\.json$/, '.stop'), jsonFile.replace(/\.json$/, '.log')]) {
     try {
-      fs.unlinkSync(a.file);
+      fs.unlinkSync(f);
     } catch {
       /* ignore */
     }
   }
+}
+
+function statusCommand() {
+  const agents = listAgents();
+  const live = agents.filter((a) => a.alive);
+  for (const a of agents.filter((x) => !x.alive)) cleanupDeadAgent(a.file);
   if (live.length === 0) {
     console.log('No tunnel agents are running on this machine.');
     return;
@@ -1552,10 +1584,119 @@ async function stopCommand() {
   }
 }
 
+// Matches one running agent against what the person typed for --tail: its
+// pid exactly, its hostname exactly, or a case-insensitive substring of
+// either its hostname or its raw tunnelId (hostnames are the normal case;
+// tunnelId is there for the rare moment a tunnel is up but not yet assigned
+// one). Exact pid/hostname first, so a tunnelId that happens to contain
+// another live tunnel's hostname as a substring can never steal the match.
+function matchAgents(live, selector) {
+  const exact = live.filter((a) => String(a.data.pid) === selector || a.data.hostname === selector);
+  if (exact.length) return exact;
+  const needle = selector.toLowerCase();
+  return live.filter((a) => (a.data.hostname || '').toLowerCase().includes(needle) || String(a.data.tunnelId).toLowerCase().includes(needle));
+}
+
+function describeAgent({ data }) {
+  return `${data.hostname ? `https://${data.hostname}` : data.tunnelId}  (pid ${data.pid})`;
+}
+
+async function tailCommand(selector) {
+  const agents = listAgents();
+  for (const a of agents.filter((x) => !x.alive)) cleanupDeadAgent(a.file);
+  const live = agents.filter((a) => a.alive);
+  if (live.length === 0) {
+    console.log('No tunnel agents are running on this machine.');
+    return;
+  }
+
+  let chosen;
+  if (selector === true) {
+    if (live.length > 1) {
+      console.log('More than one tunnel is running — say which with --tail <hostname-or-pid>:');
+      for (const a of live) console.log(`  ${describeAgent(a)}`);
+      return;
+    }
+    chosen = live[0];
+  } else {
+    const matches = matchAgents(live, selector);
+    if (matches.length === 0) {
+      console.log(`No running tunnel matches "${selector}". Currently running:`);
+      for (const a of live) console.log(`  ${describeAgent(a)}`);
+      return;
+    }
+    if (matches.length > 1) {
+      console.log(`"${selector}" matches more than one running tunnel — be more specific:`);
+      for (const a of matches) console.log(`  ${describeAgent(a)}`);
+      return;
+    }
+    [chosen] = matches;
+  }
+
+  const logFile = chosen.file.replace(/\.json$/, '.log');
+  console.log(`Tailing ${describeAgent(chosen)} — Ctrl+C to stop.`);
+  console.log('');
+
+  let lastSize = 0;
+  try {
+    const existing = fs.readFileSync(logFile, 'utf8');
+    const lines = existing.split('\n').filter(Boolean);
+    for (const line of lines.slice(-40)) console.log(line);
+    lastSize = Buffer.byteLength(existing, 'utf8');
+  } catch {
+    /* no log yet (agent just started, or hasn't logged anything this run) — that's fine, keep polling below */
+  }
+
+  let stopped = false;
+  const onSignal = () => {
+    stopped = true;
+    console.log('\nStopped watching.');
+  };
+  process.on('SIGINT', onSignal);
+  process.on('SIGTERM', onSignal);
+  try {
+    while (!stopped) {
+      await new Promise((r) => setTimeout(r, 300));
+      let size;
+      try {
+        ({ size } = fs.statSync(logFile));
+      } catch {
+        // The log is gone — either the tunnel stopped cleanly (remove()
+        // deletes it, same as the .json we already confirmed with
+        // pidAlive below) or it just hasn't been created yet.
+        if (!pidAlive(chosen.data.pid)) {
+          console.log(`\n${describeAgent(chosen)} is no longer running.`);
+          return;
+        }
+        continue;
+      }
+      if (size < lastSize) lastSize = 0; // defensive only — nothing truncates this file in normal operation
+      if (size > lastSize) {
+        const fd = fs.openSync(logFile, 'r');
+        try {
+          const buf = Buffer.alloc(size - lastSize);
+          fs.readSync(fd, buf, 0, buf.length, lastSize);
+          for (const line of buf.toString('utf8').split('\n').filter(Boolean)) console.log(line);
+        } finally {
+          fs.closeSync(fd);
+        }
+        lastSize = size;
+      }
+      if (!pidAlive(chosen.data.pid)) {
+        console.log(`\n${describeAgent(chosen)} is no longer running.`);
+        return;
+      }
+    }
+  } finally {
+    process.removeListener('SIGINT', onSignal);
+    process.removeListener('SIGTERM', onSignal);
+  }
+}
+
 // ─── command entry ───────────────────────────────────────────────────────────
 
 function parseTunnelArgs(args) {
-  const opts = { start: null, port: null, apiBase: null, status: false, stop: false, help: false };
+  const opts = { start: null, port: null, apiBase: null, status: false, stop: false, tail: null, help: false };
   for (let i = 0; i < args.length; i++) {
     let arg = args[i];
     let inline = null;
@@ -1587,6 +1728,20 @@ function parseTunnelArgs(args) {
       case '--stop':
         opts.stop = true;
         break;
+      case '--tail': {
+        // Optional value, unlike --start/--port/--api-base: bare --tail
+        // auto-picks the one running agent, a value picks among several.
+        // true (not a string) is how tailCommand tells "bare" apart from
+        // an actual id — a bare flag can't collide with one, since every
+        // real hostname/tunnelId/pid is a string once parsed.
+        if (inline !== null) {
+          opts.tail = inline;
+        } else {
+          const next = args[i + 1];
+          opts.tail = next !== undefined && !next.startsWith('--') ? (i++, next) : true;
+        }
+        break;
+      }
       case '--help':
       case '-h':
         opts.help = true;
@@ -1596,10 +1751,10 @@ function parseTunnelArgs(args) {
         throw new TunnelUsageError(arg.startsWith('--') ? `Unknown option: ${arg}` : 'Unexpected argument (did you forget --start before the token?).');
     }
   }
-  const modes = [opts.start !== null, opts.status, opts.stop].filter(Boolean).length;
+  const modes = [opts.start !== null, opts.status, opts.stop, opts.tail !== null].filter(Boolean).length;
   if (!opts.help) {
-    if (modes === 0) throw new TunnelUsageError('Choose one of --start, --status or --stop.');
-    if (modes > 1) throw new TunnelUsageError('Use only one of --start, --status or --stop.');
+    if (modes === 0) throw new TunnelUsageError('Choose one of --start, --status, --stop or --tail.');
+    if (modes > 1) throw new TunnelUsageError('Use only one of --start, --status, --stop or --tail.');
     if (opts.start !== null && opts.port === null) throw new TunnelUsageError('--start needs --port <target>, e.g. --port localhost:8080');
     if (opts.start === null && (opts.port !== null || opts.apiBase !== null)) throw new TunnelUsageError('--port and --api-base only apply to --start.');
   }
@@ -1629,7 +1784,19 @@ async function startCommand(opts) {
   if (!reachable) console.log(`Warning: nothing is listening on ${target.label} yet — visitors will get 502 until it is up.`);
 
   const state = new StateFile();
-  const agent = new TunnelAgent({ apiBase, token: opts.start, target, onState: (s) => state.update(s) });
+  // Every line this prints to the terminal also lands in state.logFile, so
+  // "dalus tunnel --tail" in another terminal has the same thing to follow
+  // (see StateFile.appendLog and tailCommand).
+  const agent = new TunnelAgent({
+    apiBase,
+    token: opts.start,
+    target,
+    onState: (s) => state.update(s),
+    log: (line) => {
+      console.log(line);
+      state.appendLog(line);
+    },
+  });
 
   let signals = 0;
   const onSignal = () => {
@@ -1699,6 +1866,7 @@ async function tunnelCommand(args) {
     }
     if (opts.status) return statusCommand();
     if (opts.stop) return await stopCommand();
+    if (opts.tail !== null) return await tailCommand(opts.tail);
     await startCommand(opts);
   } catch (err) {
     if (!(err instanceof TunnelUsageError)) throw err;
@@ -1715,6 +1883,7 @@ export {
   Connection,
   Target,
   StateFile,
+  matchAgents,
   parseTarget,
   parseTunnelArgs,
   normalizeApiBase,

@@ -616,11 +616,20 @@ test('parseTarget rejects everything that is not a loopback host:port', () => {
 
 test('parseTunnelArgs', () => {
   const t = 'x'.repeat(32);
-  assert.deepEqual(parseTunnelArgs(['--start', t, '--port', 'localhost:8080']), { start: t, port: 'localhost:8080', apiBase: null, status: false, stop: false, help: false });
+  assert.deepEqual(parseTunnelArgs(['--start', t, '--port', 'localhost:8080']), { start: t, port: 'localhost:8080', apiBase: null, status: false, stop: false, tail: null, help: false });
   assert.equal(parseTunnelArgs([`--start=${t}`, '--port=8080', '--api-base=https://a.b']).apiBase, 'https://a.b');
   assert.equal(parseTunnelArgs(['--status']).status, true);
   assert.equal(parseTunnelArgs(['--stop']).stop, true);
   assert.equal(parseTunnelArgs(['--help']).help, true);
+  // --tail: bare (auto-pick the one running agent), with a value, and with
+  // an inline =value — all three ways --start/--port already work above.
+  assert.equal(parseTunnelArgs(['--tail']).tail, true);
+  assert.equal(parseTunnelArgs(['--tail', 'my.host.example']).tail, 'my.host.example');
+  assert.equal(parseTunnelArgs(['--tail=my.host.example']).tail, 'my.host.example');
+  // A bare --tail followed by another flag (not a value for it) still
+  // parses as the bare form, same as --status/--stop never needing one.
+  assert.equal(parseTunnelArgs(['--tail', '--help']).tail, true);
+  assert.throws(() => parseTunnelArgs(['--tail', '--start', t]), /only one/);
   assert.throws(() => parseTunnelArgs([]), /Choose one of/);
   assert.throws(() => parseTunnelArgs(['--start', t]), /needs --port/);
   assert.throws(() => parseTunnelArgs(['--start']), /--start needs a value/);
@@ -1395,5 +1404,89 @@ test('CLI: Ctrl+C (SIGINT) stops the agent cleanly', { timeout: 60000 }, async (
     child.kill();
     await gw.close();
     await local.close();
+  }
+});
+
+test('CLI: --tail streams a running tunnel log live, from another process', { timeout: 60000 }, async () => {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'dalus-home-'));
+  const env = { ...process.env, HOME: home, USERPROFILE: home };
+  const gw = await new MockGateway().listen();
+  const local = await startLocal(routes());
+  const child = spawn(process.execPath, [BIN, 'tunnel', '--start', gw.token, '--port', `127.0.0.1:${local.port}`, '--api-base', gw.apiBase], { env });
+  let out = '';
+  child.stdout.on('data', (d) => (out += d));
+  child.stderr.on('data', (d) => (out += d));
+
+  let tailChild;
+  try {
+    await waitFor(() => out.includes('Tunnel online'), 10000, 'CLI to come online');
+
+    tailChild = spawn(process.execPath, [BIN, 'tunnel', '--tail'], { env });
+    let tailOut = '';
+    tailChild.stdout.on('data', (d) => (tailOut += d));
+    tailChild.stderr.on('data', (d) => (tailOut += d));
+    // Wait for the LATER of the two things --tail prints at attach time
+    // (the header, then the replayed history) — waiting on the header
+    // alone would be a race, since it can arrive over the pipe before the
+    // history that's printed right after it in the same synchronous call.
+    await waitFor(() => tailOut.includes('Tunnel online'), 10000, '--tail to attach and replay the existing "Tunnel online" banner');
+    assert.match(tailOut, /Tailing https:\/\/t1\.tunnel\.test/);
+
+    // Something genuinely new, written only after --tail attached, to prove
+    // this is a live follow and not a one-time dump of what was there already.
+    gw.closeAgent(1000, 'test reconnect');
+    await waitFor(() => tailOut.includes('Reconnected.'), 15000, '--tail to show a line appended after it attached');
+
+    assert.ok(!tailOut.includes(gw.token), 'token leaked to --tail output');
+  } finally {
+    if (tailChild) tailChild.kill();
+    child.kill();
+    await gw.close();
+    await local.close();
+  }
+});
+
+test('CLI: --tail with nothing running says so, and --tail <selector> narrows among several', { timeout: 60000 }, async () => {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'dalus-home-'));
+  const env = { ...process.env, HOME: home, USERPROFILE: home };
+  assert.match(execFileSync(process.execPath, [BIN, 'tunnel', '--tail'], { env, encoding: 'utf8' }), /No tunnel agents are running/);
+
+  const gwA = await new MockGateway({ token: `${TOKEN}a` }).listen();
+  const gwB = await new MockGateway({ token: `${TOKEN}b` }).listen();
+  const localA = await startLocal(routes());
+  const localB = await startLocal(routes());
+  const childA = spawn(process.execPath, [BIN, 'tunnel', '--start', gwA.token, '--port', `127.0.0.1:${localA.port}`, '--api-base', gwA.apiBase], { env });
+  const childB = spawn(process.execPath, [BIN, 'tunnel', '--start', gwB.token, '--port', `127.0.0.1:${localB.port}`, '--api-base', gwB.apiBase], { env });
+  let outA = '';
+  let outB = '';
+  childA.stdout.on('data', (d) => (outA += d));
+  childB.stdout.on('data', (d) => (outB += d));
+  try {
+    await waitFor(() => outA.includes('Tunnel online') && outB.includes('Tunnel online'), 10000, 'both CLIs to come online');
+    const ambiguous = execFileSync(process.execPath, [BIN, 'tunnel', '--tail'], { env, encoding: 'utf8' });
+    assert.match(ambiguous, /More than one tunnel is running/);
+    // Both mock tunnels share one fixed test hostname (t1.tunnel.test), so
+    // the listing disambiguates by pid here — exactly why matchAgents
+    // checks pid first, before falling back to hostname/tunnelId matching.
+    assert.match(ambiguous, new RegExp(`pid ${childA.pid}`));
+    assert.match(ambiguous, new RegExp(`pid ${childB.pid}`));
+
+    const tailChild = spawn(process.execPath, [BIN, 'tunnel', '--tail', String(childB.pid)], { env });
+    let tailOut = '';
+    tailChild.stdout.on('data', (d) => (tailOut += d));
+    try {
+      await waitFor(() => tailOut.includes(`pid ${childB.pid}`), 10000, '--tail <pid> to pick the one asked for, not the other');
+    } finally {
+      tailChild.kill();
+    }
+
+    assert.match(execFileSync(process.execPath, [BIN, 'tunnel', '--tail', 'no-such-host'], { env, encoding: 'utf8' }), /No running tunnel matches/);
+  } finally {
+    childA.kill();
+    childB.kill();
+    await gwA.close();
+    await gwB.close();
+    await localA.close();
+    await localB.close();
   }
 });
