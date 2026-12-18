@@ -1635,17 +1635,25 @@ async function tailCommand(selector) {
 
   const logFile = chosen.file.replace(/\.json$/, '.log');
   console.log(`Tailing ${describeAgent(chosen)} — Ctrl+C to stop.`);
-  console.log('');
 
+  // The replayed history below can legitimately include the exact "Tunnel
+  // online" banner text that --start itself prints — that's the point, it's
+  // real history, from whenever this tunnel actually came online — but
+  // without a clear marker it reads exactly like a fresh --start just ran
+  // in THIS terminal. These two lines exist only so that never happens.
   let lastSize = 0;
   try {
     const existing = fs.readFileSync(logFile, 'utf8');
     const lines = existing.split('\n').filter(Boolean);
-    for (const line of lines.slice(-40)) console.log(line);
+    if (lines.length > 0) {
+      console.log('--- history (already happened before --tail attached) ---');
+      for (const line of lines.slice(-40)) console.log(line);
+    }
     lastSize = Buffer.byteLength(existing, 'utf8');
   } catch {
     /* no log yet (agent just started, or hasn't logged anything this run) — that's fine, keep polling below */
   }
+  console.log('--- live — watching for anything new ---');
 
   let stopped = false;
   const onSignal = () => {
