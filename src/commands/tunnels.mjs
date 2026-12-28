@@ -102,6 +102,7 @@ import path from 'path';
 import { WebSocket } from 'ws';
 import { loadCredentials, CREDENTIALS_PATH } from '../config.mjs';
 import { getPackageVersion } from '../version.mjs';
+import { dispatcherFor, wsAgentFor } from '../proxy.mjs';
 
 // ─── protocol constants & limits ─────────────────────────────────────────────
 
@@ -1003,6 +1004,12 @@ class Connection {
         maxPayload: LIMITS.maxMessageBytes,
         perMessageDeflate: false, // bodies are usually compressed already; don't burn CPU on either end
         followRedirects: false,
+        // undefined when no proxy is configured — the `ws` package treats
+        // a missing `agent` exactly like one that was never mentioned, so
+        // this never changes behaviour for the common case. See
+        // ../proxy.mjs: never applied to openWebSocket's OWN connection
+        // below, which is to the local service, not the gateway.
+        agent: wsAgentFor(this.session.wsUrl),
       });
       this.ws = ws;
       ws.on('open', () => this.onOpen());
@@ -1804,6 +1811,11 @@ async function startCommand(opts) {
       console.log(line);
       state.appendLog(line);
     },
+    // TunnelAgent's own default (fetchImpl = fetch) is left alone for
+    // tests to keep injecting their own mock; this is the one real place
+    // that needs to care whether a proxy is configured at all. See
+    // ../proxy.mjs.
+    fetchImpl: (url, init) => fetch(url, { ...init, dispatcher: dispatcherFor(url) }),
   });
 
   let signals = 0;

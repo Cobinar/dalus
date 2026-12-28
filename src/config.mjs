@@ -18,6 +18,12 @@ import jsonc from 'jsonc-parser';
 const CONFIG_FILENAMES = ['dalus.jsonc', 'dalus.toml', 'dalus.json'];
 const CREDENTIALS_DIR = path.join(os.homedir(), '.dalus');
 const CREDENTIALS_PATH = path.join(CREDENTIALS_DIR, 'credentials.json');
+// Local machine/network preferences — currently just the proxy setting
+// (see ../proxy.mjs). Deliberately its own file, not folded into
+// credentials.json: this isn't a login, it's "how this machine reaches
+// the network," but it CAN end up holding a proxy URL's embedded
+// user:pass@, so it gets the same owner-only permissions regardless.
+const SETTINGS_PATH = path.join(CREDENTIALS_DIR, 'settings.json');
 
 class DalusConfigError extends Error {}
 
@@ -134,14 +140,34 @@ function clearCredentials() {
   if (fs.existsSync(CREDENTIALS_PATH)) fs.unlinkSync(CREDENTIALS_PATH);
 }
 
+/** Never throws, never returns null — an unreadable or missing settings
+ * file is just "nothing set yet", not an error worth surfacing; nothing
+ * that reads this needs to distinguish the two. */
+function loadSettings() {
+  if (!fs.existsSync(SETTINGS_PATH)) return {};
+  try {
+    return JSON.parse(fs.readFileSync(SETTINGS_PATH, 'utf8'));
+  } catch {
+    return {};
+  }
+}
+
+function saveSettings(settings) {
+  fs.mkdirSync(CREDENTIALS_DIR, { recursive: true });
+  fs.writeFileSync(SETTINGS_PATH, JSON.stringify(settings, null, 2), { mode: 0o600 });
+}
+
 export { 
   DalusConfigError,
   CONFIG_FILENAMES,
   CREDENTIALS_PATH,
+  SETTINGS_PATH,
   findConfigFile,
   loadConfig,
   resolveEnv,
   loadCredentials,
   saveCredentials,
   clearCredentials,
+  loadSettings,
+  saveSettings,
  };

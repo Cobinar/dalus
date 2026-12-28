@@ -11,6 +11,7 @@
 import { spawn } from 'child_process';
 import readline from 'readline';
 import { getPackageVersion, PACKAGE_NAME } from '../version.mjs';
+import { dispatcherFor } from '../proxy.mjs';
 
 const REGISTRY_URL = `https://registry.npmjs.org/${PACKAGE_NAME}`;
 const REGISTRY_TIMEOUT_MS = 8000;
@@ -40,7 +41,7 @@ async function fetchRegistryInfo() {
   const timer = setTimeout(() => controller.abort(), REGISTRY_TIMEOUT_MS);
   let res;
   try {
-    res = await fetch(REGISTRY_URL, { signal: controller.signal });
+    res = await fetch(REGISTRY_URL, { signal: controller.signal, dispatcher: dispatcherFor(REGISTRY_URL) });
   } catch (err) {
     throw new Error(`Could not reach the npm registry (${err.message}). Check your connection and try again.`);
   } finally {
