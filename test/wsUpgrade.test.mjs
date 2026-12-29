@@ -33,19 +33,30 @@ async function waitFor(fn, ms = 3000, what = 'condition') {
 // Stands in for code-server or any other local service that accepts a
 // WebSocket on some path.
 class LocalWsServer {
-  constructor() {
+  // requireProtocol: stands in for a local service like ttyd that only
+  // engages once a specific subprotocol is negotiated — every other test
+  // in this file omits it, leaving today's default (no protocol handling
+  // at all) exactly as it was.
+  constructor({ requireProtocol } = {}) {
     this.received = [];
     this.sockets = [];
+    this.negotiatedProtocols = [];
+    this.requireProtocol = requireProtocol;
   }
   async listen() {
     this.http = http.createServer((_req, res) => {
       res.writeHead(404);
       res.end();
     });
-    this.wss = new WebSocketServer({ noServer: true });
+    this.wss = new WebSocketServer(
+      this.requireProtocol
+        ? { noServer: true, handleProtocols: (protocols) => (protocols.has(this.requireProtocol) ? this.requireProtocol : false) }
+        : { noServer: true },
+    );
     this.http.on('upgrade', (req, socket, head) => {
       this.wss.handleUpgrade(req, socket, head, (ws) => {
         this.sockets.push(ws);
+        this.negotiatedProtocols.push(ws.protocol);
         ws.on('message', (data, isBinary) => this.received.push({ data, isBinary }));
       });
     });
@@ -300,5 +311,48 @@ test('the local service declining the upgrade is relayed as an ordinary (non-101
     });
   } finally {
     await new Promise((resolve) => local.close(resolve));
+  }
+});
+
+test('the visitor\'s requested subprotocol is re-requested against the local service — a ttyd-shaped local service that requires one', { timeout: 10000 }, async () => {
+  // Stands in for ttyd specifically: confirmed against a real local ttyd
+  // instance that without this, the handshake still completes (101) but
+  // the service never streams anything afterward — which is exactly what
+  // handleProtocols returning false here would otherwise produce (a
+  // rejected upgrade), making this the regression guard for that failure
+  // mode, not just a "does it still connect" smoke test.
+  const local = await new LocalWsServer({ requireProtocol: 'tty' }).listen();
+  try {
+    await connected(local.port, async (gw) => {
+      const sid = 41;
+      gw.sendJson({ t: 'request.start', sid, method: 'GET', path: '/ws', headers: [['host', 'x'], ['sec-websocket-protocol', 'tty']], has_body: false, upgrade: true });
+      const start = await gw.waitForMessage((m) => m.t === 'response.start' && m.sid === sid, 3000);
+      assert.equal(start.status, 101, 'the local service only accepts when "tty" is actually offered — 101 here means it was');
+      await waitFor(() => local.negotiatedProtocols.length > 0, 3000, 'local WS accepted');
+      assert.equal(local.negotiatedProtocols[0], 'tty');
+
+      // and data actually flows — the symptom this fixes wasn't a failed
+      // handshake, it was a silent one
+      gw.sendBinary(FRAME_WS_BINARY, sid, Buffer.from([1, 2, 3]));
+      await waitFor(() => local.received.length > 0, 3000, 'local service received the relayed message');
+    });
+  } finally {
+    await local.close();
+  }
+});
+
+test('a visitor request with no subprotocol at all (VS Code Server\'s own shape) is unaffected — no protocol is requested either', { timeout: 10000 }, async () => {
+  const local = await new LocalWsServer().listen();
+  try {
+    await connected(local.port, async (gw) => {
+      const sid = 42;
+      gw.sendJson({ t: 'request.start', sid, method: 'GET', path: '/ws', headers: [['host', 'x']], has_body: false, upgrade: true });
+      const start = await gw.waitForMessage((m) => m.t === 'response.start' && m.sid === sid, 3000);
+      assert.equal(start.status, 101);
+      await waitFor(() => local.negotiatedProtocols.length > 0, 3000, 'local WS accepted');
+      assert.equal(local.negotiatedProtocols[0], '', 'nothing was offered, so nothing should be negotiated');
+    });
+  } finally {
+    await local.close();
   }
 });

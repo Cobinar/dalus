@@ -695,9 +695,14 @@ class Stream {
     // A separate handshake gets a separate key the `ws` package generates
     // itself; none of the visitor's own negotiation (which the gateway
     // already stripped Upgrade/Connection from as hop-by-hop anyway)
-    // carries over.
+    // carries over AS HEADERS. The one exception is the subprotocol,
+    // captured below before it's deleted here along with the rest —
+    // that one gets properly RE-REQUESTED, not forwarded as a header,
+    // since this is a real, separate handshake with its own negotiation.
+    let requestedProtocols;
     for (const k of Object.keys(headers)) {
       const lower = k.toLowerCase();
+      if (lower === 'sec-websocket-protocol') requestedProtocols = headers[k];
       if (lower.startsWith('sec-websocket-') || lower === 'connection' || lower === 'upgrade') delete headers[k];
     }
     const scheme = target.scheme === 'https' ? 'wss' : 'ws';
@@ -707,7 +712,21 @@ class Stream {
 
     let ws;
     try {
-      ws = new WebSocket(url, opts);
+      // Request the SAME subprotocol(s) the visitor's own browser asked
+      // for — confirmed against a real local ttyd, not assumed: without
+      // this, ttyd's own handshake still completes (101, same as always),
+      // but ttyd's backend never engages its terminal-streaming protocol
+      // handler, so the connection just sits open and silent forever — no
+      // error, no close, nothing, which is exactly "the websocket
+      // connection passed but nothing arrived". A local service that
+      // never requests one (confirmed separately against VS Code
+      // Server's own actual browser bundle: no Sec-WebSocket-Protocol
+      // anywhere in it) gets `requestedProtocols` undefined here, so this
+      // is an exact no-op for it — nothing changes for anything that was
+      // already working.
+      ws = requestedProtocols
+        ? new WebSocket(url, requestedProtocols.split(',').map((p) => p.trim()).filter(Boolean), opts)
+        : new WebSocket(url, opts);
     } catch (err) {
       return this.fail('local_error', err);
     }
